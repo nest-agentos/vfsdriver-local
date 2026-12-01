@@ -20,7 +20,12 @@ function predicate(schema: SeqRowSchema, value: SeqRowPredicate, parameters: unk
     return `${column} ${operators[value.op]} ?`;
 }
 function cursorCondition(schema: SeqRowSchema, query: SeqRowQuery, cursor: SeqRowCursor, parameters: unknown[]): string {
-    const columns = Object.keys(schema.columns), orders = query.orderBy ?? [], terms: string[] = [];
+    const columns=Object.keys(schema.columns),orders=query.orderBy??[],terms:string[]=[];
+    if(orders.length&&orders.every(order=>order.direction==='asc'&&!schema.columns[order.column].nullable)){
+        const names=[...orders.map(order=>`c${columns.indexOf(order.column)}`),'field'];
+        parameters.push(...cursor.order.map(scalar),SEQ_FIELD_PREFIX+cursor.key);
+        return `(${names.join(',')}) > (${names.map(()=>'?').join(',')})`;
+    }
     for (let position = 0; position <= orders.length; position++) {
         const equal = orders.slice(0,position).map((order,index) => {
             parameters.push(scalar(cursor.order[index])); return `c${columns.indexOf(order.column)} IS ?`;
