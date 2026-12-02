@@ -39,6 +39,20 @@ export class NodeFsOps implements IFsOps {
         return stat && revisionOf(stat);
     }
 
+    async statWithRevision(path: string): Promise<StatResult | null> {
+        const stat = await fs.lstat(path, { bigint: true }).catch(missingPath);
+        if (!stat) return null;
+        return {
+            size: Number(stat.size),
+            mtimeMs: Number(stat.mtimeNs) / 1_000_000,
+            birthtimeMs: Number(stat.birthtimeNs) / 1_000_000,
+            isDirectory: stat.isDirectory(),
+            isSymbolicLink: stat.isSymbolicLink(),
+            isFile: stat.isFile(),
+            revision: stat.isFile() ? revisionOf(stat) : undefined,
+        };
+    }
+
     async readFileVersion(path: string, offset = 0, length?: number): Promise<{ data: ArrayBuffer; revision: string } | null> {
         const file = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(missingPath);
         if (!file) return null;

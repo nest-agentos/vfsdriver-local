@@ -18,6 +18,7 @@ export interface StatResult {
     isDirectory: boolean;
     isSymbolicLink?: boolean;
     isFile?: boolean;
+    revision?: string;
 }
 
 export interface DirEntry {
@@ -34,6 +35,8 @@ export interface IFsOps {
     readFileVersion?(path: string, offset?: number, length?: number): Promise<{ data: ArrayBuffer; revision: string } | null>;
     /** Get a validator for the current regular file, or null when the path is missing. */
     fileRevision?(path: string): Promise<string | null>;
+    /** Stat the path with the same validator as readFileVersion for regular files. */
+    statWithRevision?(path: string): Promise<StatResult | null>;
 
     /**
      * Write data to a file.

@@ -164,10 +164,14 @@ export class LocalFSBackend implements IStorageBackend {
 
     async stat(path: string): Promise<FSNode | null> {
         return this.withDbRead(async db => {
-            const stat = await this.fsOps.stat(this.resolve(path));
+            const stat = await this.statFull(this.resolve(path));
             if (!stat) return null;
             return toFSNode(path, stat, await db.getMetaExt(path));
         });
+    }
+
+    private statFull(realPath: string): Promise<StatResult | null> {
+        return this.fsOps.statWithRevision ? this.fsOps.statWithRevision(realPath) : this.fsOps.stat(realPath);
     }
 
     /**
@@ -342,7 +346,7 @@ export class LocalFSBackend implements IStorageBackend {
 
     async read(path: string, options?: ReadOptions): Promise<Uint8Array> {
         const realPath = this.resolve(path);
-        if ((options?.onRevision || options?.ifRevision !== undefined) && this.fsOps.readFileVersion) {
+        if ((options?.onRevision || options?.ifRevision !== undefined) && this.fsOps.statWithRevision && this.fsOps.readFileVersion) {
             const file = await this.fsOps.readFileVersion(realPath, options.offset, options.length);
             if (!file) throw new FSError('ENOENT', 'File does not exist', 'read', path);
             if (options.ifRevision !== undefined && options.ifRevision !== file.revision)
@@ -369,7 +373,7 @@ export class LocalFSBackend implements IStorageBackend {
     readonly supportsUnconditionalWrite = true;
 
     get replace(): IStorageBackend['replace'] {
-        return this.fsOps?.fileRevision && this.fsOps.readFileVersion ? this.replaceFile : undefined;
+        return this.fsOps?.fileRevision && this.fsOps.readFileVersion && this.fsOps.statWithRevision ? this.replaceFile : undefined;
     }
 
     async write(path: string, content: Uint8Array): Promise<FSNode> {
@@ -387,9 +391,7 @@ export class LocalFSBackend implements IStorageBackend {
                 throw new FSError('ECONFLICT', 'File changed since the expected revision', 'write', path);
             }
             checkOperation(options);
-            const result = await this.publishFile(db, path, realPath, content);
-            const revision = await this.fsOps.fileRevision!(realPath);
-            return {...result, revision: revision ?? undefined};
+            return this.publishFile(db, path, realPath, content);
         });
     }
 
@@ -400,7 +402,7 @@ export class LocalFSBackend implements IStorageBackend {
             : content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength) as ArrayBuffer;
         // The filesystem publishes one whole value while the sidecar serializes VFS writers.
         await this.fsOps.writeFile(realPath, data);
-        const stat = await this.fsOps.stat(realPath);
+        const stat = await this.statFull(realPath);
         if (!stat) throw new Error(`write failed: ${path}`);
         return toFSNode(path, stat, ext);
     }
@@ -868,6 +870,7 @@ function toFSNode(path: string, stat: StatResult, ext: MetaExtRow | null): FSNod
         ...base,
         type: 'file',
         size: stat.size,
+        ...(stat.revision === undefined ? {} : { revision: stat.revision }),
         contentHash: undefined,
         assetDirPath: undefined,
     } as FSFileNode;

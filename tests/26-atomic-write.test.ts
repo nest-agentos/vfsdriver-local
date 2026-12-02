@@ -52,6 +52,7 @@ it('commits one of two writes using the same file revision on independent SQLite
         let revision: string | undefined;
         expect(await first.readContent(path, {encoding: 'utf-8', onRevision: value => {revision = value;}})).toBe('original');
         expect(revision).toBeTruthy();
+        expect((await first.getNode(path))?.revision).toBe(revision);
         let secondRevision: string | undefined;
         await second.readContent(path, {onRevision: value => {secondRevision = value;}});
         expect(secondRevision).toBe(revision);
@@ -64,6 +65,7 @@ it('commits one of two writes using the same file revision on independent SQLite
         expect(results[1 - winner]).toMatchObject({status: 'rejected', reason: {code: 'ECONFLICT'}});
         expect(revisions[winner]).toBeTruthy();
         expect(revisions[winner]).not.toBe(revision);
+        expect((await second.getNode(path))?.revision).toBe(revisions[winner]);
         expect(await first.readContent(path, {encoding: 'utf-8', ifRevision: revisions[winner]})).toBe(values[winner]);
         await first.appendContent(path, '!');
         await expect(second.writeContent(path, 'stale', {ifRevision: revisions[winner]})).rejects.toMatchObject({code: 'ECONFLICT'});

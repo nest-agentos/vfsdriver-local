@@ -34,8 +34,8 @@ it('retries metadata when another backend renames during filesystem I/O', async 
     const {root, backend, fs} = await fixture();
     const writer = new LocalFSBackend({rootDir: join(root, 'files'), sidecarDir: join(root, 'db')});
     await writer.init(); cleanup.push(() => writer.close());
-    const original = fs.stat.bind(fs);
-    vi.spyOn(fs, 'stat').mockImplementationOnce(async path => {
+    const original = fs.statWithRevision.bind(fs);
+    vi.spyOn(fs, 'statWithRevision').mockImplementationOnce(async path => {
         const stale = await original(path);
         await writer.rename('/old.seq', '/new.seq');
         return stale;
