@@ -3,29 +3,70 @@
  * IFsOps implementation backed by node:fs (Node.js / Electron).
  */
 
-import { promises as fs } from 'node:fs';
+import { constants, promises as fs, type BigIntStats } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import nodePath from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { FSError } from '@nestos/vfs-core';
 import type { IFsOps, StatResult, DirEntry } from './fs-ops';
 
+function revisionOf(stat: BigIntStats): string {
+    if (stat.isDirectory()) throw new FSError('EISDIR', 'Cannot read a directory as a file');
+    if (!stat.isFile()) throw new FSError('EACCES', 'Only regular files support revisioned access');
+    return createHash('sha256').update(
+        `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+    ).digest('base64url');
+}
+
+function missingPath(error: NodeJS.ErrnoException): null {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+    throw error;
+}
+
+function asFileBuffer(buffer: Buffer): ArrayBuffer {
+    return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength) as ArrayBuffer;
+}
+
+async function readRange(file: FileHandle, offset: number, length: number): Promise<ArrayBuffer> {
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await file.read(buffer, 0, length, offset);
+    return asFileBuffer(buffer.subarray(0, bytesRead));
+}
+
 export class NodeFsOps implements IFsOps {
+    async fileRevision(path: string): Promise<string | null> {
+        const stat = await fs.lstat(path, { bigint: true }).catch(missingPath);
+        return stat && revisionOf(stat);
+    }
+
+    async readFileVersion(path: string, offset = 0, length?: number): Promise<{ data: ArrayBuffer; revision: string } | null> {
+        const file = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(missingPath);
+        if (!file) return null;
+        try {
+            const revision = revisionOf(await file.stat({ bigint: true }));
+            const data = length === undefined
+                ? asFileBuffer((await file.readFile()).subarray(offset))
+                : await readRange(file, offset, length);
+            if (revision !== revisionOf(await file.stat({ bigint: true })))
+                throw new FSError('EBUSY', 'File changed during the read; retry to obtain a consistent revision', 'read', path);
+            return { data, revision };
+        } finally { await file.close(); }
+    }
+
     async readFileRange(path: string, offset: number, length: number): Promise<ArrayBuffer | null> {
         const file = await fs.open(path, 'r').catch((error: NodeJS.ErrnoException) => {
             if (error.code === 'ENOENT') return null;
             throw error;
         });
         if (!file) return null;
-        try {
-            const buffer = Buffer.alloc(length);
-            const { bytesRead } = await file.read(buffer, 0, length, offset);
-            return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + bytesRead) as ArrayBuffer;
-        } finally { await file.close(); }
+        try { return await readRange(file, offset, length); }
+        finally { await file.close(); }
     }
 
     async readFile(p: string): Promise<ArrayBuffer | null> {
         try {
             const buf = await fs.readFile(p);
-            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+            return asFileBuffer(buf);
         } catch (e: unknown) {
             if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
             throw e;

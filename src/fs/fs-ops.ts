@@ -30,6 +30,10 @@ export interface IFsOps {
     readFile(path: string): Promise<ArrayBuffer | null>;
     /** Read at most length bytes without allocating the entire file. */
     readFileRange?(path: string, offset: number, length: number): Promise<ArrayBuffer | null>;
+    /** Read bytes and the validator for the exact file version used by the read. */
+    readFileVersion?(path: string, offset?: number, length?: number): Promise<{ data: ArrayBuffer; revision: string } | null>;
+    /** Get a validator for the current regular file, or null when the path is missing. */
+    fileRevision?(path: string): Promise<string | null>;
 
     /**
      * Write data to a file.

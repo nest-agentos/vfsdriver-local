@@ -20,8 +20,11 @@ import type {
     RecordQueryOptions,
     RecordQueryResult,
     RecordWalkOptions,
+    ReadOptions,
+    OperationOptions,
+    ReplaceCondition,
 } from '@nestos/vfs-core';
-import { FSError, generateId } from '@nestos/vfs-core';
+import { checkOperation, FSCapabilityError, FSError, generateId } from '@nestos/vfs-core';
 import type { ISidecarDb, MetaExtRow } from './db/sidecar-interface';
 import { SIDECAR_OPERATIONS, countSidecarOperations, type SidecarOperation } from './db/sidecar-stats';
 import type { IFsOps, StatResult } from './fs/fs-ops';
@@ -257,23 +260,15 @@ export class LocalFSBackend implements IStorageBackend {
     }
 
     async delete(path: string, options?: { recursive?: boolean }): Promise<void> {
-        const realPath = this.resolve(path);
-        const stat = await this.fsOps.stat(realPath);
-        if (!stat) { await this.deletePathData(path); return; }
-
-        if (stat.isDirectory && options?.recursive) {
-            await this._deleteDirRecursive(realPath);
-        } else if (stat.isDirectory) {
-            await this.fsOps.rmdir(realPath);
-        } else {
-            await this.fsOps.unlink(realPath);
-        }
-
-        // Clean up sidecar metadata
-        await this.deletePathData(path);
-    }
-    private deletePathData(path: string): Promise<void> {
-        return this.withDb(async db => {await db.clearRecordSubtree?.(path); await db.deleteMetaExt(path);});
+        await this.withDb(async db => {
+            const realPath = this.resolve(path);
+            const stat = await this.fsOps.stat(realPath);
+            if (stat?.isDirectory && options?.recursive) await this._deleteDirRecursive(realPath);
+            else if (stat?.isDirectory) await this.fsOps.rmdir(realPath);
+            else if (stat) await this.fsOps.unlink(realPath);
+            await db.clearRecordSubtree?.(path);
+            await db.deleteMetaExt(path);
+        });
     }
 
     private async _deleteDirRecursive(realPath: string): Promise<void> {
@@ -345,8 +340,17 @@ export class LocalFSBackend implements IStorageBackend {
 
     // ══ Content ══════════════════════════════════════════════════
 
-    async read(path: string, options?: { offset?: number; length?: number }): Promise<Uint8Array> {
+    async read(path: string, options?: ReadOptions): Promise<Uint8Array> {
         const realPath = this.resolve(path);
+        if ((options?.onRevision || options?.ifRevision !== undefined) && this.fsOps.readFileVersion) {
+            const file = await this.fsOps.readFileVersion(realPath, options.offset, options.length);
+            if (!file) throw new FSError('ENOENT', 'File does not exist', 'read', path);
+            if (options.ifRevision !== undefined && options.ifRevision !== file.revision)
+                throw new FSError('ECONFLICT', 'File changed since the expected revision', 'read', path);
+            options.onRevision?.(file.revision);
+            return new Uint8Array(file.data);
+        }
+        if (options?.ifRevision !== undefined) throw new FSCapabilityError('file revisions');
         if (options?.length !== undefined && this.fsOps.readFileRange) {
             const data = await this.fsOps.readFileRange(realPath, options.offset ?? 0, options.length);
             if (!data) throw new Error(`ENOENT: ${path}`);
@@ -362,16 +366,42 @@ export class LocalFSBackend implements IStorageBackend {
         return bytes;
     }
 
+    readonly supportsUnconditionalWrite = true;
+
+    get replace(): IStorageBackend['replace'] {
+        return this.fsOps?.fileRevision && this.fsOps.readFileVersion ? this.replaceFile : undefined;
+    }
+
     async write(path: string, content: Uint8Array): Promise<FSNode> {
-        const realPath = this.resolve(path);
+        return this.withDb(db => this.publishFile(db, path, this.resolve(path), content));
+    }
 
-        // IFsOps.writeFile is contractually atomic (temp-rename on POSIX).
-        // No staging/DB round-trip needed — the filesystem is the authority.
-        await this.fsOps.writeFile(realPath, content.buffer as ArrayBuffer);
+    private replaceFile(path: string, content: Uint8Array, condition: ReplaceCondition, options?: OperationOptions): Promise<FSNode> {
+        return this.withDb(async db => {
+            const realPath = this.resolve(path);
+            checkOperation(options);
+            if (condition.kind === 'create-only') {
+                if (await this.fsOps.stat(realPath))
+                    throw new FSError('EEXIST', 'File already exists', 'write', path);
+            } else if (await this.fsOps.fileRevision!(realPath) !== condition.revision) {
+                throw new FSError('ECONFLICT', 'File changed since the expected revision', 'write', path);
+            }
+            checkOperation(options);
+            const result = await this.publishFile(db, path, realPath, content);
+            const revision = await this.fsOps.fileRevision!(realPath);
+            return {...result, revision: revision ?? undefined};
+        });
+    }
 
+    private async publishFile(db: ISidecarDb, path: string, realPath: string, content: Uint8Array): Promise<FSNode> {
+        const ext = await db.getMetaExt(path);
+        const data = content.byteOffset === 0 && content.byteLength === content.buffer.byteLength
+            ? content.buffer as ArrayBuffer
+            : content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength) as ArrayBuffer;
+        // The filesystem publishes one whole value while the sidecar serializes VFS writers.
+        await this.fsOps.writeFile(realPath, data);
         const stat = await this.fsOps.stat(realPath);
         if (!stat) throw new Error(`write failed: ${path}`);
-        const ext = this.db ? await this.db.getMetaExt(path) : null;
         return toFSNode(path, stat, ext);
     }
 
